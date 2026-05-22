@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release, for example v0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish release
+    runs-on: windows-latest
+
+    env:
+      DOTNET_VERSION: "10.0.x"
+      SOLUTION_PATH: SpeedAutoKey.sln
+      PROJECT_PATH: src/SpeedAutoKey/SpeedAutoKey.csproj
+      PUBLISH_DIR: .build/publish
+      RELEASE_DIR: .build/release
+      ASSET_NAME: SpeedAutoKey-win-x64.exe
+      MAX_EXE_SIZE_BYTES: "94371840"
+
+    steps:
+      - name: Resolve release tag
+        id: vars
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ github.event.inputs.tag }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "Release tag is empty."
+          }
+
+          if ($tag -notmatch '^v.+') {
+            throw "Release tag must start with 'v'. Actual: $tag"
+          }
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ steps.vars.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7 # v5
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Build
+        shell: pwsh
+        run: dotnet build $env:SOLUTION_PATH -c Release
+
+      - name: Verify formatting
+        shell: pwsh
+        run: dotnet format $env:SOLUTION_PATH --verify-no-changes
+
+      - name: Publish win-x64
+        shell: pwsh
+        run: |
+          dotnet publish $env:PROJECT_PATH `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:PublishReadyToRun=false `
+            -p:ContinuousIntegrationBuild=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -o $env:PUBLISH_DIR
+
+      - name: Prepare release assets
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path $env:RELEASE_DIR -Force | Out-Null
+
+          $publishedExe = Join-Path $env:PUBLISH_DIR "SpeedAutoKey.exe"
+          $releaseExe = Join-Path $env:RELEASE_DIR $env:ASSET_NAME
+          if (-not (Test-Path $publishedExe)) {
+            throw "Published executable not found: $publishedExe"
+          }
+
+          Copy-Item $publishedExe $releaseExe -Force
+          $releaseSize = (Get-Item $releaseExe).Length
+          if ($releaseSize -gt [int64]$env:MAX_EXE_SIZE_BYTES) {
+            throw "Release executable is too large: $releaseSize bytes. Limit: $env:MAX_EXE_SIZE_BYTES bytes."
+          }
+
+          Push-Location $env:RELEASE_DIR
+          $checksumName = "$($env:ASSET_NAME).sha256"
+          $hash = Get-FileHash -Algorithm SHA256 $env:ASSET_NAME
+          "{0}  {1}" -f $hash.Hash.ToLowerInvariant(), $env:ASSET_NAME |
+            Set-Content -Path $checksumName -Encoding ascii
+          Pop-Location
+
+          Get-ChildItem $env:RELEASE_DIR | Format-Table Name, Length
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.vars.outputs.tag }}"
+          $releaseExe = Join-Path $env:RELEASE_DIR $env:ASSET_NAME
+          $checksum = Join-Path $env:RELEASE_DIR "$($env:ASSET_NAME).sha256"
+          $releaseNotes = @'
+          ## Download
+
+          Download and run `SpeedAutoKey-win-x64.exe`.
+
+          ## Files
+
+          - `SpeedAutoKey-win-x64.exe`: self-contained Windows x64 executable.
+          - `SpeedAutoKey-win-x64.exe.sha256`: optional SHA256 checksum.
+          '@
+
+          gh release view $tag --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release delete $tag --repo "${{ github.repository }}" --yes
+          }
+
+          gh release create $tag `
+            $releaseExe `
+            $checksum `
+            --repo "${{ github.repository }}" `
+            --verify-tag `
+            --title "SpeedAutoKey $tag" `
+            --notes $releaseNotes `
+            --generate-notes
